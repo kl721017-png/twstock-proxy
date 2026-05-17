@@ -1,27 +1,124 @@
-const express = require('express');
-const axios = require('axios');
+const express = require("express");
+const axios = require("axios");
+const cors = require("cors");
+
 const app = express();
+app.use(cors());
 app.use(express.json());
-app.use((req,res,next)=>{res.header('Access-Control-Allow-Origin','*');res.header('Access-Control-Allow-Headers','Content-Type, Authorization');if(req.method==='OPTIONS')return res.sendStatus(200);next();});
 
-const FINMIND_TOKEN = process.env.FINMIND_TOKEN || process.env.finmind_token || '';
-const FINMIND_BASE = 'https://api.finmindtrade.com/api/v4';
-const headers = () => FINMIND_TOKEN ? { Authorization: `Bearer ${FINMIND_TOKEN}` } : {};
-let stockInfoCache = { at: 0, data: [] };
+const PORT = process.env.PORT || 3000;
+const FINMIND_TOKEN = process.env.FINMIND_TOKEN || "";
+const FINMIND_BASE = "https://api.finmindtrade.com/api/v4";
 
-function dateNDaysAgo(n){const d=new Date();d.setDate(d.getDate()-n);return d.toISOString().slice(0,10)}
-async function finmindData(params){const {data}=await axios.get(`${FINMIND_BASE}/data`,{params,headers:headers(),timeout:20000});if(data.status && data.status!==200) throw new Error(data.msg || 'FinMind error');return data.data || []}
-async function getStockInfo(){const now=Date.now();if(stockInfoCache.data.length && now-stockInfoCache.at<24*3600*1000)return stockInfoCache.data;const data=await finmindData({dataset:'TaiwanStockInfo'});stockInfoCache={at:now,data};return data}
+function authHeaders() {
+  return FINMIND_TOKEN ? { Authorization: `Bearer ${FINMIND_TOKEN}` } : {};
+}
 
-app.get('/',(req,res)=>res.json({status:'ok',service:'twstock-watch-proxy',token:FINMIND_TOKEN?'set':'missing'}));
+function formatDate(d) {
+  return d.toISOString().slice(0, 10);
+}
 
-app.get('/search',async(req,res)=>{try{const q=String(req.query.query||'').trim().toLowerCase();if(!q)return res.json({stocks:[]});const all=await getStockInfo();const results=all.filter(s=>String(s.stock_id||'').toLowerCase().includes(q)||String(s.stock_name||'').toLowerCase().includes(q)).filter(s=>['twse','tpex','上市','上櫃','股票'].some(t=>String(s.type||s.industry_category||'').includes(t)) || /^\d{4}$/.test(String(s.stock_id))).slice(0,12).map(s=>({stock_id:String(s.stock_id),stock_name:s.stock_name||s.stock_id,industry_category:s.industry_category,type:s.type}));res.json({stocks:results,coins:results.map(s=>({symbol:s.stock_id,name:s.stock_name}))});}catch(e){console.error('[search]',e.message);res.json({stocks:[],coins:[]});}});
+function getDateRange(days = 240) {
+  const end = new Date();
+  const start = new Date();
+  start.setDate(end.getDate() - days);
+  return {
+    start_date: formatDate(start),
+    end_date: formatDate(end),
+  };
+}
 
-app.get('/klines',async(req,res)=>{try{const symbol=String(req.query.symbol||req.query.stock_id||'').trim();const limit=Math.min(parseInt(req.query.limit||'160',10)||160,300);if(!symbol)return res.status(400).json({error:'missing symbol'});const start_date=req.query.start_date || dateNDaysAgo(Math.ceil(limit*2.2));const end_date=req.query.end_date || new Date().toISOString().slice(0,10);let rows=await finmindData({dataset:'TaiwanStockPrice',data_id:symbol,start_date,end_date});rows=rows.sort((a,b)=>String(a.date).localeCompare(String(b.date))).slice(-limit);res.json(rows);}catch(e){console.error('[klines]',e.message);res.json([]);}});
+app.get("/", (req, res) => {
+  res.json({
+    status: "ok",
+    service: "twstock-watch-proxy",
+    token: FINMIND_TOKEN ? "set" : "missing",
+    routes: ["/stock/:stockId", "/search?q=2330"]
+  });
+});
 
-app.get('/prices',async(req,res)=>{try{const symbols=String(req.query.symbols||'').split(',').map(s=>s.trim()).filter(Boolean);if(!symbols.length)return res.status(400).json({error:'missing symbols'});const result={RAW:{}};await Promise.all(symbols.map(async sym=>{try{const rows=await finmindData({dataset:'TaiwanStockPrice',data_id:sym,start_date:dateNDaysAgo(20),end_date:new Date().toISOString().slice(0,10)});const sorted=rows.sort((a,b)=>String(a.date).localeCompare(String(b.date)));const last=sorted[sorted.length-1],prev=sorted[sorted.length-2];if(last){result.RAW[sym]={TWD:{PRICE:+last.close,CHANGEPCT24H:prev?((+last.close-+prev.close)/+prev.close*100):0,VOLUME24HOURTO:+last.Trading_money||0,LASTUPDATE:last.date}}}}catch(e){}}));res.json(result);}catch(e){console.error('[prices]',e.message);res.json({RAW:{}});}});
+app.get("/search", async (req, res) => {
+  try {
+    const q = String(req.query.q || "").trim();
 
-app.get('/usage',async(req,res)=>{try{const {data}=await axios.get('https://api.web.finmindtrade.com/v2/user_info',{headers:headers(),timeout:10000});res.json(data);}catch(e){res.status(500).json({error:e.response?.data||e.message});}});
+    const resp = await axios.get(`${FINMIND_BASE}/data`, {
+      headers: authHeaders(),
+      params: { dataset: "TaiwanStockInfo" },
+      timeout: 20000,
+    });
 
-const port=process.env.PORT||3000;
-app.listen(port,()=>console.log(`TWStock proxy running on ${port}`));
+    const rows = resp.data?.data || [];
+
+    const filtered = rows
+      .filter(x => {
+        const id = String(x.stock_id || "");
+        const name = String(x.stock_name || "");
+        const type = String(x.type || "");
+        return (
+          (id.includes(q) || name.includes(q)) &&
+          (type.includes("twse") || type.includes("tpex") || type.includes("上市") || type.includes("上櫃") || type === "")
+        );
+      })
+      .slice(0, 20)
+      .map(x => ({
+        stock_id: x.stock_id,
+        stock_name: x.stock_name,
+        industry_category: x.industry_category,
+        type: x.type,
+      }));
+
+    res.json({ status: "ok", data: filtered });
+  } catch (err) {
+    res.status(500).json({
+      status: "error",
+      message: err.response?.data || err.message,
+    });
+  }
+});
+
+app.get("/stock/:stockId", async (req, res) => {
+  try {
+    const stockId = String(req.params.stockId || "").trim();
+    const { start_date, end_date } = getDateRange(260);
+
+    const priceReq = axios.get(`${FINMIND_BASE}/data`, {
+      headers: authHeaders(),
+      params: {
+        dataset: "TaiwanStockPrice",
+        data_id: stockId,
+        start_date,
+        end_date,
+      },
+      timeout: 30000,
+    });
+
+    const chipReq = axios.get(`${FINMIND_BASE}/data`, {
+      headers: authHeaders(),
+      params: {
+        dataset: "TaiwanStockInstitutionalInvestorsBuySell",
+        data_id: stockId,
+        start_date,
+        end_date,
+      },
+      timeout: 30000,
+    }).catch(() => ({ data: { data: [] } }));
+
+    const [priceResp, chipResp] = await Promise.all([priceReq, chipReq]);
+
+    res.json({
+      status: "ok",
+      stockId,
+      price: priceResp.data?.data || [],
+      chip: chipResp.data?.data || [],
+    });
+  } catch (err) {
+    res.status(500).json({
+      status: "error",
+      message: err.response?.data || err.message,
+    });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`twstock-watch-proxy running on ${PORT}`);
+});
